@@ -91,9 +91,9 @@ jobs:
       domain: ${{ steps.ids.outputs.domain }}
       client_name: ${{ steps.ids.outputs.client_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.11'
 
@@ -240,7 +240,7 @@ jobs:
           fi
 
       - name: Upload report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dnsguard-report-${{ steps.ids.outputs.scan_id }}
           path: reports/
@@ -283,7 +283,7 @@ jobs:
       - name: Upload the comparison
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dnsguard-comparison-${{ steps.ids.outputs.scan_id }}
           path: comparison.txt
@@ -292,7 +292,7 @@ jobs:
 
       - name: Upload diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dnsguard-diagnostics-${{ github.run_id }}
           path: reports/scan-stderr.log
@@ -324,14 +324,14 @@ jobs:
     steps:
       # Checkout FIRST. actions/checkout defaults to clean: true, which runs
       # `git clean -ffdx` and would delete an artifact downloaded before it.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.11'
 
       - name: Download report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: dnsguard-report-${{ needs.analyze.outputs.scan_id }}
           path: incoming
@@ -343,7 +343,7 @@ jobs:
       # still a scan worth storing.
       - name: Download the AI analysis
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: consensus-result-${{ needs.analyze.outputs.scan_id }}
           path: consensus
