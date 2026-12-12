@@ -155,6 +155,30 @@ def test_spf_open_record_is_critical_and_never_enforcing(monkeypatch, record):
     assert "ends in" not in findings[0].detail
 
 
+@pytest.mark.parametrize(
+    ("record", "enforcing"),
+    [
+        ("v=spf1 include:x +all", False),
+        ("v=spf1 ?all", False),
+        ("v=spf1 include:x", False),
+        ("v=spf1 -all", True),
+        # The same verdicts when an include names a host containing "-all", which
+        # the substring match read as a hard-fail policy and reported as enforcing.
+        ("v=spf1 include:spf-all.example.net +all", False),
+        ("v=spf1 include:spf-all.example.net ?all", False),
+        ("v=spf1 include:spf-all.example.net", False),
+        ("v=spf1 include:spf-all.example.net -all", True),
+    ],
+)
+def test_spf_only_a_hard_fail_policy_is_reported_as_enforcing(monkeypatch, record, enforcing):
+    monkeypatch.setattr(spf_audit, "find_txt", lambda *a, **k: record)
+    monkeypatch.setattr(spf_audit, "make_resolver", lambda *a, **k: object())
+    findings = spf_audit.SpfAudit().run(one("example.com"), {})
+    reported_enforcing = "Sender authorisation policy is enforcing" in titles(findings)
+    assert reported_enforcing is enforcing
+    assert (severities(findings) == ["info"]) is enforcing
+
+
 def test_spf_neutral_record_naming_an_all_like_host_is_medium(monkeypatch):
     record = "v=spf1 include:spf-all.example.net ?all"
     monkeypatch.setattr(spf_audit, "find_txt", lambda *a, **k: record)
