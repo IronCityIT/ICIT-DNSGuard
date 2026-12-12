@@ -155,6 +155,36 @@ def test_spf_open_record_is_critical_and_never_enforcing(monkeypatch, record):
     assert "ends in" not in findings[0].detail
 
 
+_ENFORCING = "Sender authorisation policy is enforcing"
+_OPEN = "Sender policy authorises every server on the internet"
+_PERMISSIVE = "Sender policy is permissive"
+
+
+@pytest.mark.parametrize("prefix", ["v=spf1 mx", "v=spf1 include:spf-all.example.net"])
+@pytest.mark.parametrize(
+    ("policy", "severity", "title"),
+    [
+        # The verdict a client sees for each way a record can end. Only -all
+        # enforces; ~all keeps the medium "permissive" verdict main already gives.
+        ("-all", "info", _ENFORCING),
+        ("~all", "medium", _PERMISSIVE),
+        ("?all", "medium", _PERMISSIVE),
+        ("+all", "critical", _OPEN),
+        ("all", "critical", _OPEN),
+        ("", "medium", _PERMISSIVE),
+    ],
+)
+def test_spf_verdict_for_each_all_qualifier(monkeypatch, prefix, policy, severity, title):
+    record = f"{prefix} {policy}".strip()
+    monkeypatch.setattr(spf_audit, "find_txt", lambda *a, **k: record)
+    monkeypatch.setattr(spf_audit, "make_resolver", lambda *a, **k: object())
+    findings = spf_audit.SpfAudit().run(one("example.com"), {})
+    assert severities(findings) == [severity]
+    assert titles(findings) == [title]
+    if policy != "-all":
+        assert not any("enforcing" in f.title.lower() for f in findings)
+
+
 def test_spf_neutral_record_naming_an_all_like_host_is_medium(monkeypatch):
     record = "v=spf1 include:spf-all.example.net ?all"
     monkeypatch.setattr(spf_audit, "find_txt", lambda *a, **k: record)
