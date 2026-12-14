@@ -37,7 +37,7 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import find_txt, host_of, make_resolver
+from ._dns import find_txt, has_null_mx, host_of, make_resolver
 
 POLICY_PATH = "/.well-known/mta-sts.txt"
 
@@ -119,6 +119,23 @@ class TransportSecurityAudit(ScanModule):
         if not host:
             return []
         res = make_resolver(ctx.get("nameservers"))
+        # Both records protect mail *to* the domain. A null MX says there is
+        # none, so there is nothing in transit to protect and no policy to fetch.
+        if has_null_mx(res, host):
+            return [
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="info",
+                    category="email",
+                    title="Domain accepts no mail",
+                    detail=(
+                        "The domain publishes a null mail record, so no mail is delivered to "
+                        "it and inbound transport protection does not apply."
+                    ),
+                    evidence={"null_mx": True},
+                )
+            ]
         mta_sts = find_txt(res, f"_mta-sts.{host}", "v=STSv1")
         tls_rpt = find_txt(res, f"_smtp._tls.{host}", "v=TLSRPTv1")
 
