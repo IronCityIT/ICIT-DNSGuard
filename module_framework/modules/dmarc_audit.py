@@ -7,7 +7,7 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import find_txt, host_of, make_resolver
+from ._dns import find_txt, host_of, make_resolver, matching_txt
 
 POLICIES = ("none", "quarantine", "reject")
 
@@ -42,6 +42,31 @@ class DmarcAudit(ScanModule):
             return []
         res = make_resolver(ctx.get("nameservers"))
         record = find_txt(res, f"_dmarc.{host}", "v=dmarc1")
+
+        # RFC 7489 6.6.3: more than one v=DMARC1 record means DMARC processing
+        # does not apply, so the domain has no policy at all — not p=reject.
+        records = matching_txt(res, f"_dmarc.{host}", "v=dmarc1")
+        if len(records) > 1:
+            return [
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="high",
+                    title="Multiple DMARC records: DMARC is not applied",
+                    detail=(
+                        f"This domain publishes {len(records)} DMARC records. The standard allows "
+                        "exactly one, so receiving mail servers ignore all of them and spoofed mail "
+                        "is handled as if no policy existed."
+                    ),
+                    evidence={
+                        "record": "",
+                        "records": records,
+                        "record_count": len(records),
+                        "policy": "none",
+                        "remediation": "Keep one DMARC record at _dmarc with the policy and rua you intend, and delete the others.",
+                    },
+                )
+            ]
 
         if not record:
             return [
