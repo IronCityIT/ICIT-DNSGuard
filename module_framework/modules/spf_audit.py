@@ -10,7 +10,7 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import find_txt, host_of, make_resolver, resolution
+from ._dns import find_txt, host_of, make_resolver, matching_txt, resolution
 
 # Mechanisms that cost a DNS lookup against the RFC 7208 limit of 10. Note that
 # "a" and "mx" cost a lookup in their bare form too — counting only "a:"/"mx:"
@@ -267,6 +267,32 @@ class SpfAudit(ScanModule):
             return []
         res = make_resolver(ctx.get("nameservers"))
         record = find_txt(res, host, "v=spf1")
+
+        # RFC 7208 4.5: two v=spf1 records make SPF a permanent error, whatever
+        # either says. Reporting the first one as "enforcing" would be false.
+        records = matching_txt(res, host, "v=spf1")
+        if len(records) > 1:
+            return [
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="high",
+                    title="Multiple sender policy records: receivers treat SPF as a permanent error",
+                    detail=(
+                        f"This domain publishes {len(records)} SPF records. The standard allows "
+                        "exactly one, so receiving mail servers stop evaluating and treat SPF as "
+                        "broken. None of the published policies is applied."
+                    ),
+                    evidence={
+                        "record": "",
+                        "records": records,
+                        "record_count": len(records),
+                        "qualifier": "",
+                        "strength": "permanent error",
+                        "remediation": "Merge every sender into one SPF record ending in -all and delete the others.",
+                    },
+                )
+            ]
 
         if not record:
             return [
