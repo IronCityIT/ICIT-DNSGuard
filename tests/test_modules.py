@@ -231,6 +231,151 @@ def test_dmarc_partial_rollout_is_flagged(monkeypatch):
     assert any("partially applied" in t for t in titles(findings))
 
 
+# ── DMARC external report authorization (RFC 7489 §7.1) ─────────────────────
+
+
+def run_dmarc(monkeypatch, record, answers=None, target="example.com"):
+    """Run the DMARC module with `record` published and the authorization lookups
+    answered from `answers` (name -> (status, values)). A lookup for a name not
+    in `answers` fails the test: it proves no external check was made."""
+    answers = answers or {}
+    asked = []
+
+    def fake_resolution(_res, name, rtype="A"):
+        asked.append(name)
+        assert rtype == "TXT"
+        if name not in answers:
+            raise AssertionError(f"unexpected authorization lookup for {name}")
+        return answers[name]
+
+    monkeypatch.setattr(dmarc_audit, "find_txt", lambda *a, **k: record)
+    monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
+    monkeypatch.setattr(dmarc_audit, "resolution", fake_resolution)
+    return dmarc_audit.DmarcAudit().run(one(target), {}), asked
+
+
+ENFORCING = "Mail authentication policy is enforcing"
+UNDELIVERED = "Aggregate mail authentication reports will not be delivered"
+FORENSIC_UNDELIVERED = "Failure reports will not be delivered"
+UNVERIFIED = "Could not verify that an outside report mailbox accepts reports"
+
+
+def test_dmarc_reports_to_own_domain_need_no_authorization(monkeypatch):
+    findings, asked = run_dmarc(monkeypatch, "v=DMARC1; p=reject; rua=mailto:d@example.com")
+    assert asked == []
+    assert titles(findings) == [ENFORCING]
+
+
+def test_dmarc_reports_to_a_subdomain_of_the_same_domain_need_no_authorization(monkeypatch):
+    findings, asked = run_dmarc(monkeypatch, "v=DMARC1; p=reject; rua=mailto:d@mail.example.com")
+    assert asked == []
+    assert titles(findings) == [ENFORCING]
+
+
+def test_dmarc_reports_to_an_authorized_outside_domain_are_healthy(monkeypatch):
+    findings, asked = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@reports.vendor.net",
+        {"example.com._report._dmarc.reports.vendor.net": ("ok", ["v=DMARC1"])},
+    )
+    assert asked == ["example.com._report._dmarc.reports.vendor.net"]
+    assert titles(findings) == [ENFORCING]
+
+
+@pytest.mark.parametrize("status", ["nxdomain", "nodata"])
+def test_dmarc_reports_to_an_unauthorized_outside_domain_are_not_delivered(monkeypatch, status):
+    findings, _ = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@reports.vendor.net",
+        {"example.com._report._dmarc.reports.vendor.net": (status, [])},
+    )
+    assert ENFORCING not in titles(findings)
+    [finding] = findings
+    assert finding.title == UNDELIVERED
+    assert finding.severity == "low"
+    assert "will not be delivered" in finding.detail
+    assert "mailto:d@reports.vendor.net" in finding.detail
+    assert finding.evidence["destination"] == "mailto:d@reports.vendor.net"
+    assert (
+        finding.evidence["authorization_record"] == "example.com._report._dmarc.reports.vendor.net"
+    )
+
+
+def test_dmarc_authorization_record_must_start_with_the_dmarc_version(monkeypatch):
+    findings, _ = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@vendor.net",
+        {"example.com._report._dmarc.vendor.net": ("ok", ["some-other-verification=abc"])},
+    )
+    assert titles(findings) == [UNDELIVERED]
+
+
+def test_dmarc_flags_only_the_unauthorized_one_of_several_destinations(monkeypatch):
+    findings, _ = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:a@good.net,mailto:b@bad.net",
+        {
+            "example.com._report._dmarc.good.net": ("ok", ["v=DMARC1;"]),
+            "example.com._report._dmarc.bad.net": ("nxdomain", []),
+        },
+    )
+    [finding] = findings
+    assert finding.title == UNDELIVERED
+    assert finding.evidence["destination"] == "mailto:b@bad.net"
+    assert "good.net" not in finding.detail
+
+
+def test_dmarc_failure_report_destinations_are_checked_too(monkeypatch):
+    findings, _ = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@example.com; ruf=mailto:f@forensics.vendor.net",
+        {"example.com._report._dmarc.forensics.vendor.net": ("nxdomain", [])},
+    )
+    assert titles(findings) == [FORENSIC_UNDELIVERED]
+    assert findings[0].evidence["destination"] == "mailto:f@forensics.vendor.net"
+
+
+def test_dmarc_size_limit_suffix_does_not_change_the_destination_domain(monkeypatch):
+    """RFC 7489 §6.2 lets a URI carry a size limit: mailto:d@vendor.net!10m."""
+    findings, asked = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@vendor.net!10m",
+        {"example.com._report._dmarc.vendor.net": ("ok", ["v=DMARC1"])},
+    )
+    assert asked == ["example.com._report._dmarc.vendor.net"]
+    assert titles(findings) == [ENFORCING]
+
+
+def test_dmarc_authorization_lookup_error_is_could_not_verify(monkeypatch):
+    findings, _ = run_dmarc(
+        monkeypatch,
+        "v=DMARC1; p=reject; rua=mailto:d@vendor.net",
+        {"example.com._report._dmarc.vendor.net": ("error", [])},
+    )
+    assert ENFORCING not in titles(findings)
+    [finding] = findings
+    assert finding.title == UNVERIFIED
+    # Not "info": the report treats info findings as good news and hides them
+    # from the client's issue list, and this is not good news.
+    assert finding.severity == "low"
+    assert "will not be delivered" not in finding.title
+
+
+def test_dmarc_authorization_lookup_that_raises_is_could_not_verify(monkeypatch):
+    """The real lookup helper, against a resolver that blows up: no crash."""
+
+    class BrokenResolver:
+        def resolve(self, *_a, **_k):
+            raise TimeoutError("lifetime expired")
+
+    monkeypatch.setattr(
+        dmarc_audit, "find_txt", lambda *a, **k: "v=DMARC1; p=reject; rua=mailto:d@vendor.net"
+    )
+    monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: BrokenResolver())
+    findings = dmarc_audit.DmarcAudit().run(one("example.com"), {})
+    assert titles(findings) == [UNVERIFIED]
+
+
 # ── DNSSEC ───────────────────────────────────────────────────────────────────
 
 
