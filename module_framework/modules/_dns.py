@@ -112,6 +112,16 @@ def find_txt(res: dns.resolver.Resolver, name: str, prefix: str) -> str:
     return ""
 
 
+def matching_txt(res: dns.resolver.Resolver, name: str, prefix: str) -> list[str]:
+    """Every TXT record at `name` whose value starts with `prefix` (case-insensitive).
+
+    One entry per record, so a record split across several strings counts once.
+    `find_txt` stops at the first match; SPF and DMARC need the count, because
+    publishing two of either breaks the mechanism (RFC 7208 4.5, RFC 7489 6.6.3).
+    """
+    return [txt for txt in txt_records(res, name) if txt.lower().startswith(prefix.lower())]
+
+
 #: Why a lookup produced no usable answer. The distinction matters for takeover
 #: analysis and is lost by `query`, which collapses all of these to [].
 #:   ok        records were returned
