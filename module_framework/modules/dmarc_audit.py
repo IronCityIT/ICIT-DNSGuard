@@ -7,9 +7,56 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import find_txt, host_of, make_resolver
+from ._dns import find_txt, host_of, make_resolver, resolution
 
 POLICIES = ("none", "quarantine", "reject")
+
+# What a report URI tag delivers, as the client would read it.
+REPORT_KINDS = {
+    "rua": ("Aggregate mail authentication reports will not be delivered", "aggregate"),
+    "ruf": ("Failure reports will not be delivered", "failure"),
+}
+
+
+def destination_domain(uri: str) -> str:
+    """The mailbox domain of a DMARC report URI, or "" if it is not a mailto.
+
+    RFC 7489 §6.2 allows a size limit after "!" (mailto:d@vendor.net!10m).
+    """
+    if not uri.lower().startswith("mailto:"):
+        return ""
+    address = uri[len("mailto:") :].split("!", 1)[0]
+    return address.rpartition("@")[2].strip().lower().rstrip(".")
+
+
+def same_organization(domain: str, destination: str) -> bool:
+    """Whether reports to `destination` stay inside `domain`'s organization.
+
+    Deliberately conservative: the repo has no public-suffix list, so this is an
+    exact match or one name being a subdomain of the other, not a true
+    organizational-domain comparison. Siblings (a.example.com reporting to
+    b.example.com) are therefore treated as outside and checked, which can only
+    over-report; it never skips a check RFC 7489 §7.1 requires.
+    """
+    return (
+        destination == domain
+        or destination.endswith("." + domain)
+        or domain.endswith("." + destination)
+    )
+
+
+def report_authorization(res: Any, domain: str, destination: str) -> tuple[str, str]:
+    """RFC 7489 §7.1: an outside mailbox must publish
+    <domain>._report._dmarc.<destination> TXT "v=DMARC1..." or receivers drop
+    the reports. Returns (status, record name); status is "authorized",
+    "unauthorized" or "unverified" (the lookup itself failed)."""
+    name = f"{domain}._report._dmarc.{destination}"
+    status, values = resolution(res, name, "TXT")
+    if status == "error":
+        return "unverified", name
+    if any(v.lower().startswith("v=dmarc1") for v in values):
+        return "authorized", name
+    return "unauthorized", name
 
 
 def parse_dmarc(record: str) -> dict[str, Any]:
@@ -109,6 +156,8 @@ class DmarcAudit(ScanModule):
                 )
             )
 
+        findings.extend(self._outside_destinations(res, host, parsed))
+
         if not findings:
             findings.append(
                 Finding(
@@ -120,4 +169,59 @@ class DmarcAudit(ScanModule):
                     evidence=parsed,
                 )
             )
+        return findings
+
+    def _outside_destinations(self, res: Any, host: str, parsed: dict[str, Any]) -> list[Finding]:
+        """One finding per rua/ruf mailbox outside the domain that has not
+        authorized it (or whose authorization could not be checked)."""
+        findings: list[Finding] = []
+        for tag, (title, kind) in REPORT_KINDS.items():
+            for uri in parsed[tag]:
+                dest = destination_domain(uri)
+                if not dest or same_organization(host, dest):
+                    continue
+                status, record_name = report_authorization(res, host, dest)
+                if status == "authorized":
+                    continue
+                evidence = {
+                    **parsed,
+                    "destination": uri,
+                    "authorization_record": record_name,
+                    "authorization": status,
+                    "remediation": (
+                        f'Ask the operator of {dest} to publish a TXT record "v=DMARC1" at '
+                        f"{record_name}, or send reports to a mailbox that has."
+                    ),
+                }
+                if status == "unverified":
+                    findings.append(
+                        Finding(
+                            module=self.name,
+                            target=host,
+                            severity="low",
+                            title="Could not verify that an outside report mailbox accepts reports",
+                            detail=(
+                                f"The policy sends {kind} reports to {uri}, outside {host}. "
+                                f"The lookup for the authorization record {record_name} failed, "
+                                "so whether receivers will deliver these reports is unknown."
+                            ),
+                            evidence=evidence,
+                        )
+                    )
+                    continue
+                findings.append(
+                    Finding(
+                        module=self.name,
+                        target=host,
+                        severity="low",
+                        title=title,
+                        detail=(
+                            f"The policy sends {kind} reports to {uri}, outside {host}, but "
+                            f"{dest} has not published the authorization record {record_name}. "
+                            f"Receiving mail servers discard reports to an unauthorized outside "
+                            f"mailbox, so {kind} reports will not be delivered to that address."
+                        ),
+                        evidence=evidence,
+                    )
+                )
         return findings
