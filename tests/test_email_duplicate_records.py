@@ -79,12 +79,22 @@ def test_spf_duplicates_are_matched_case_insensitively(monkeypatch):
     assert any("permanent error" in t for t in titles(findings))
 
 
+# The SPF audit follows include: targets (RFC 7208 5.2), and an include that
+# publishes no policy is itself a permerror. The single-record zones below are
+# meant to be valid, so they publish what they include.
+INCLUDED = {
+    ("_spf.google.com", "TXT"): [txt("v=spf1 ip4:192.0.2.0/24 ~all")],
+    ("sendgrid.net", "TXT"): [txt("v=spf1 ip4:198.51.100.0/24 ~all")],
+}
+
+
 def test_one_spf_record_split_across_strings_is_not_a_duplicate(monkeypatch):
     zone = {
+        **INCLUDED,
         ("example.com", "TXT"): [
             txt("v=spf1 include:_spf.google.com ", "include:sendgrid.net -all"),
             txt("MS=ms12345678"),
-        ]
+        ],
     }
     findings = run(spf_audit, monkeypatch, zone)
     assert titles(findings) == ["Sender authorisation policy is enforcing"]
@@ -92,12 +102,13 @@ def test_one_spf_record_split_across_strings_is_not_a_duplicate(monkeypatch):
 
 def test_unrelated_txt_records_do_not_trigger_the_duplicate_finding(monkeypatch):
     zone = {
+        **INCLUDED,
         ("example.com", "TXT"): [
             txt("v=spf1 include:_spf.google.com -all"),
             txt("google-site-verification=abc123"),
             txt("docusign=1234"),
             txt("note: v=spf1 lives in another record"),
-        ]
+        ],
     }
     findings = run(spf_audit, monkeypatch, zone)
     assert titles(findings) == ["Sender authorisation policy is enforcing"]

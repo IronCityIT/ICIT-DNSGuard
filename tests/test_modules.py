@@ -206,14 +206,14 @@ def test_parse_dmarc_defaults_an_unknown_policy_to_none():
 
 
 def test_dmarc_missing_is_high(monkeypatch):
-    monkeypatch.setattr(dmarc_audit, "find_txt", lambda *a, **k: "")
+    monkeypatch.setattr(dmarc_audit, "matching_txt", lambda *a, **k: [])
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
     findings = dmarc_audit.DmarcAudit().run(one("example.com"), {})
     assert severities(findings) == ["high"]
 
 
 def test_dmarc_monitor_only_and_no_reporting_raises_both(monkeypatch):
-    monkeypatch.setattr(dmarc_audit, "find_txt", lambda *a, **k: "v=DMARC1; p=none")
+    monkeypatch.setattr(dmarc_audit, "matching_txt", lambda *a, **k: ["v=DMARC1; p=none"])
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
     findings = dmarc_audit.DmarcAudit().run(one("example.com"), {})
     assert set(titles(findings)) == {
@@ -224,7 +224,9 @@ def test_dmarc_monitor_only_and_no_reporting_raises_both(monkeypatch):
 
 def test_dmarc_partial_rollout_is_flagged(monkeypatch):
     monkeypatch.setattr(
-        dmarc_audit, "find_txt", lambda *a, **k: "v=DMARC1; p=reject; pct=25; rua=mailto:a@x.com"
+        dmarc_audit,
+        "matching_txt",
+        lambda *a, **k: ["v=DMARC1; p=reject; pct=25; rua=mailto:a@x.com"],
     )
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
     findings = dmarc_audit.DmarcAudit().run(one("example.com"), {})
@@ -248,7 +250,7 @@ def run_dmarc(monkeypatch, record, answers=None, target="example.com"):
             raise AssertionError(f"unexpected authorization lookup for {name}")
         return answers[name]
 
-    monkeypatch.setattr(dmarc_audit, "find_txt", lambda *a, **k: record)
+    monkeypatch.setattr(dmarc_audit, "matching_txt", lambda *a, **k: [record] if record else [])
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
     monkeypatch.setattr(dmarc_audit, "resolution", fake_resolution)
     return dmarc_audit.DmarcAudit().run(one(target), {}), asked
@@ -369,7 +371,9 @@ def test_dmarc_authorization_lookup_that_raises_is_could_not_verify(monkeypatch)
             raise TimeoutError("lifetime expired")
 
     monkeypatch.setattr(
-        dmarc_audit, "find_txt", lambda *a, **k: "v=DMARC1; p=reject; rua=mailto:d@vendor.net"
+        dmarc_audit,
+        "matching_txt",
+        lambda *a, **k: ["v=DMARC1; p=reject; rua=mailto:d@vendor.net"],
     )
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: BrokenResolver())
     findings = dmarc_audit.DmarcAudit().run(one("example.com"), {})
