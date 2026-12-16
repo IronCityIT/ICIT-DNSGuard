@@ -52,6 +52,7 @@ the confidence field says plainly where proof stops.
 
 from __future__ import annotations
 
+import re
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -117,7 +118,22 @@ CLAIMABLE_ZONES: dict[str, dict[str, Any]] = {
     "cloudapp.azure.com": {"kind": "cloud hosting", "open": True},
     "trafficmanager.net": {"kind": "traffic routing", "open": True},
     "blob.core.windows.net": {"kind": "object storage", "open": True},
-    "amazonaws.com": {"kind": "object storage", "open": True},
+    # AWS is listed per endpoint, never as a blanket `amazonaws.com`. Ancestor
+    # matching would otherwise make every AWS name "claimable", including the
+    # ones AWS generates with a random suffix nobody can choose — a deleted load
+    # balancer (`*.elb.amazonaws.com`), API Gateway (`*.execute-api.*`), EC2
+    # public names. Those cannot be re-registered by an outsider, so they fall
+    # through to the "dangling" verdict, which is the honest one.
+    #
+    # S3: the bucket name is the hostname label and is chosen by whoever creates
+    # the bucket, so a deleted bucket can be re-created by anyone. This is the
+    # global endpoint; the regional and website endpoints are matched by
+    # S3_REGIONAL_ZONE below rather than listed one region at a time.
+    "s3.amazonaws.com": {"kind": "object storage", "open": True},
+    # Elastic Beanstalk: the environment's CNAME prefix is chosen by the
+    # customer and is released when the environment is terminated. Regional
+    # zones (`us-east-1.elasticbeanstalk.com`) match this entry as ancestors.
+    "elasticbeanstalk.com": {"kind": "application hosting", "open": True},
     # Business platforms. Claiming needs an account with that provider, which is
     # a real but larger step than signing up for free dynamic DNS.
     "myshopify.com": {"kind": "commerce platform", "open": False},
@@ -140,6 +156,14 @@ CLAIMABLE_ZONES: dict[str, dict[str, Any]] = {
     "canny.io": {"kind": "feedback portal", "open": False},
     "tilda.ws": {"kind": "site builder", "open": False},
 }
+
+#: S3's regional zones, which are siblings of `s3.amazonaws.com` rather than
+#: children of it, so ancestor matching alone cannot reach them. Covers
+#: `s3.<region>`, the legacy `s3-<region>`, and both website spellings
+#: `s3-website-<region>` and `s3-website.<region>`. Anchored at both ends so
+#: nothing else under amazonaws.com — and nothing that merely contains this
+#: text — is mistaken for a bucket endpoint.
+S3_REGIONAL_ZONE = re.compile(r"^s3(?:-website)?[.-][a-z]{2}(?:-[a-z]+)+-\d+\.amazonaws\.com$")
 
 #: Labels a person is expected to trust with something. A takeover of `blog` is
 #: an embarrassment; a takeover of `vpn`, `sso` or `login` is a credential
@@ -189,14 +213,17 @@ def _zone_entry(apex: str) -> dict[str, Any] | None:
     """The claimable-zone entry covering `apex`, if any.
 
     Matched on the apex *and* its ancestors, because a provider may serve each
-    customer region from its own zone (`s3.eu-west-1.amazonaws.com`) while the
-    claim mechanism belongs to the parent.
+    customer region from its own zone (`us-east-1.elasticbeanstalk.com`) while
+    the claim mechanism belongs to the parent. S3's regional zones are siblings
+    of the global one, not children, so they are matched by pattern instead.
     """
     labels = apex.split(".")
     for cut in range(len(labels)):
         candidate = ".".join(labels[cut:])
         if candidate in CLAIMABLE_ZONES:
             return {"zone": candidate, **CLAIMABLE_ZONES[candidate]}
+        if S3_REGIONAL_ZONE.match(candidate):
+            return {"zone": candidate, **CLAIMABLE_ZONES["s3.amazonaws.com"]}
     return None
 
 
