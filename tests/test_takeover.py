@@ -236,8 +236,9 @@ def test_a_domain_with_no_aliases_at_all_produces_nothing(monkeypatch):
 
 
 def test_a_regional_provider_subzone_still_matches_its_parent(monkeypatch):
-    """Providers serve customers from per-region zones. The claim mechanism
-    belongs to the parent, so matching only the exact apex would miss them."""
+    """Providers serve customers from per-region zones. Matching only the exact
+    apex would miss them. For S3 the regional zone is itself the match: the
+    provider's brand apex is no longer a blanket entry (see the AWS tests below)."""
     dns = FakeDns(
         {
             ("assets.example.com", "CNAME"): ["bucket.s3.eu-west-1.amazonaws.com."],
@@ -246,7 +247,7 @@ def test_a_regional_provider_subzone_still_matches_its_parent(monkeypatch):
     )
     f = by_asset(run(monkeypatch, dns, {"assets.example.com"}), "assets.example.com")[0]
     assert f.evidence["verdict"] == "claimable_service"
-    assert f.evidence["service"]["zone"] == "amazonaws.com"
+    assert f.evidence["service"]["zone"] == "s3.eu-west-1.amazonaws.com"
 
 
 def test_a_platform_needing_an_account_is_high_not_critical(monkeypatch):
@@ -261,6 +262,148 @@ def test_a_platform_needing_an_account_is_high_not_critical(monkeypatch):
     f = by_asset(run(monkeypatch, dns, {"secure.example.com"}), "secure.example.com")[0]
     assert f.evidence["service"]["open"] is False
     assert f.severity == "high"
+
+
+# ── AWS: only customer-chosen names are claimable ────────────────────────────
+#
+# AWS generates load balancer and API Gateway hostnames with a random suffix
+# nobody can choose, so a deleted one cannot be re-registered by an outsider.
+# Calling it a confirmed takeover would be a false critical in front of a client.
+# S3 bucket names and Elastic Beanstalk environment names *are* chosen by the
+# customer and can be re-created by anyone once released.
+
+#: Names that must never appear in client-facing finding text.
+UNDERLYING_TOOLS = (
+    "dnspython",
+    "dns.resolver",
+    "crt.sh",
+    "nuclei",
+    "subjack",
+    "zap",
+    "amass",
+    "subfinder",
+    "dnsrecon",
+)
+
+
+def _assert_client_safe(findings):
+    for f in findings:
+        text = f"{f.title} {f.detail} {f.remediation}".lower()
+        for tool in UNDERLYING_TOOLS:
+            assert tool not in text, f"{tool!r} named in finding text: {text}"
+
+
+@pytest.mark.parametrize(
+    "soa",
+    [
+        # Wherever the SOA walk lands, the answer must be the same: no AWS
+        # ancestor zone makes a generated name claimable.
+        "us-east-1.elb.amazonaws.com",
+        "elb.amazonaws.com",
+        "amazonaws.com",
+    ],
+)
+def test_a_deleted_load_balancer_is_dangling_not_a_confirmed_takeover(monkeypatch, soa):
+    dns = FakeDns(
+        {
+            ("app.example.com", "CNAME"): ["name-123456789.us-east-1.elb.amazonaws.com."],
+            (soa, "SOA"): ["ns.aws.example. x. 1 2 3 4 5"],
+        }
+    )
+    findings = run(monkeypatch, dns, {"app.example.com"})
+    f = by_asset(findings, "app.example.com")[0]
+    assert f.evidence["verdict"] == "dangling"
+    assert f.confidence == "possible"
+    assert f.severity == "medium"
+    assert "service" not in f.evidence
+    _assert_client_safe(findings)
+
+
+def test_a_deleted_load_balancer_on_a_trusted_label_is_high_never_critical(monkeypatch):
+    dns = FakeDns(
+        {
+            ("portal.example.com", "CNAME"): ["name-123456789.us-east-1.elb.amazonaws.com."],
+            ("elb.amazonaws.com", "SOA"): ["ns.aws.example. x. 1 2 3 4 5"],
+        }
+    )
+    f = by_asset(run(monkeypatch, dns, {"portal.example.com"}), "portal.example.com")[0]
+    assert f.evidence["verdict"] == "dangling"
+    assert f.confidence == "possible"
+    assert f.severity == "high"
+
+
+def test_a_deleted_api_gateway_endpoint_is_dangling(monkeypatch):
+    dns = FakeDns(
+        {
+            ("api.example.com", "CNAME"): ["a1b2c3d4e5.execute-api.us-east-1.amazonaws.com."],
+            ("execute-api.us-east-1.amazonaws.com", "SOA"): ["ns.aws.example. x. 1 2 3 4 5"],
+        }
+    )
+    findings = run(monkeypatch, dns, {"api.example.com"})
+    f = by_asset(findings, "api.example.com")[0]
+    assert f.evidence["verdict"] == "dangling"
+    assert f.confidence == "possible"
+    _assert_client_safe(findings)
+
+
+@pytest.mark.parametrize(
+    ("destination", "zone"),
+    [
+        ("bucket.s3-website-us-east-1.amazonaws.com", "s3-website-us-east-1.amazonaws.com"),
+        ("bucket.s3-website.eu-central-1.amazonaws.com", "s3-website.eu-central-1.amazonaws.com"),
+        ("bucket.s3.amazonaws.com", "s3.amazonaws.com"),
+        ("bucket.s3.ap-southeast-2.amazonaws.com", "s3.ap-southeast-2.amazonaws.com"),
+        ("bucket.s3-us-west-2.amazonaws.com", "s3-us-west-2.amazonaws.com"),
+        ("bucket.s3-website-us-gov-west-1.amazonaws.com", "s3-website-us-gov-west-1.amazonaws.com"),
+    ],
+)
+def test_a_deleted_s3_bucket_is_still_claimable(monkeypatch, destination, zone):
+    dns = FakeDns(
+        {
+            ("assets.example.com", "CNAME"): [destination + "."],
+            (zone, "SOA"): ["ns.aws.example. x. 1 2 3 4 5"],
+        }
+    )
+    findings = run(monkeypatch, dns, {"assets.example.com"})
+    f = by_asset(findings, "assets.example.com")[0]
+    assert f.evidence["verdict"] == "claimable_service"
+    assert f.confidence == "confirmed"
+    assert f.evidence["service"]["zone"] == zone
+    assert f.evidence["service"]["kind"] == "object storage"
+    _assert_client_safe(findings)
+
+
+def test_a_deleted_elastic_beanstalk_environment_is_still_claimable(monkeypatch):
+    dns = FakeDns(
+        {
+            ("app.example.com", "CNAME"): ["app.us-east-1.elasticbeanstalk.com."],
+            ("us-east-1.elasticbeanstalk.com", "SOA"): ["ns.aws.example. x. 1 2 3 4 5"],
+        }
+    )
+    findings = run(monkeypatch, dns, {"app.example.com"})
+    f = by_asset(findings, "app.example.com")[0]
+    assert f.evidence["verdict"] == "claimable_service"
+    assert f.confidence == "confirmed"
+    assert f.evidence["service"]["zone"] == "elasticbeanstalk.com"
+    _assert_client_safe(findings)
+
+
+@pytest.mark.parametrize(
+    "apex",
+    [
+        "amazonaws.com",
+        "elb.amazonaws.com",
+        "us-east-1.elb.amazonaws.com",
+        "execute-api.us-east-1.amazonaws.com",
+        "compute-1.amazonaws.com",
+        "us-east-1.amazonaws.com",
+        # Looks like S3, is not: the pattern is anchored on both ends.
+        "nots3.us-east-1.amazonaws.com",
+        "s3.us-east-1.amazonaws.com.attacker.example",
+    ],
+)
+def test_aws_zones_with_generated_names_are_not_claimable(apex):
+    assert alias_takeover._zone_entry(apex) is None
 
 
 # ── reporting contract ───────────────────────────────────────────────────────
