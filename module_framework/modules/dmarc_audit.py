@@ -20,13 +20,18 @@ def parse_dmarc(record: str) -> dict[str, Any]:
             key, _, value = part.partition("=")
             tags[key.strip().lower()] = value.strip()
     policy = tags.get("p", "none").lower()
+    # A malformed pct is read like a malformed p: as the weakest value (covering
+    # no mail), never as the default that would let the scan call it enforcing.
+    raw_pct = tags.get("pct", "100")
+    pct_valid = bool(re.fullmatch(r"[0-9]{1,3}", raw_pct)) and int(raw_pct) <= 100
     return {
         "record": record,
         "policy": policy if policy in POLICIES else "none",
         "subdomain_policy": tags.get("sp", "").lower(),
         "rua": [a.strip() for a in tags.get("rua", "").split(",") if a.strip()],
         "ruf": [a.strip() for a in tags.get("ruf", "").split(",") if a.strip()],
-        "pct": int(m.group(1)) if (m := re.match(r"^(\d{1,3})$", tags.get("pct", "100"))) else 100,
+        "pct": int(raw_pct) if pct_valid else 0,
+        "pct_valid": pct_valid,
     }
 
 
@@ -80,19 +85,7 @@ class DmarcAudit(ScanModule):
                 )
             )
         elif parsed["pct"] < 100:
-            findings.append(
-                Finding(
-                    module=self.name,
-                    target=host,
-                    severity="low",
-                    title="Mail authentication policy is only partially applied",
-                    detail=f"The policy is enforced on {parsed['pct']}% of failing mail; the remainder is delivered.",
-                    evidence={
-                        **parsed,
-                        "remediation": "Raise pct to 100 once the partial rollout looks clean.",
-                    },
-                )
-            )
+            findings.append(self._partial_enforcement(host, parsed))
 
         if not parsed["rua"]:
             findings.append(
@@ -121,3 +114,66 @@ class DmarcAudit(ScanModule):
                 )
             )
         return findings
+
+    def _partial_enforcement(self, host: str, parsed: dict[str, Any]) -> Finding:
+        """Quarantine or reject with pct below 100 (or an invalid pct).
+
+        RFC 7489 §6.3: the policy applies to only pct% of failing mail; the rest
+        is handled one level weaker. So none of these is enforcing, and pct=0 is
+        as weak as monitor-only for the policy the record names.
+        """
+        weaker = {"reject": "quarantine", "quarantine": "none"}
+        acted = {"reject": "rejected", "quarantine": "quarantined"}
+        policy, pct = parsed["policy"], parsed["pct"]
+        remainder = weaker[policy]
+        evidence = {
+            **parsed,
+            "remainder_policy": remainder,
+            "remediation": "Raise pct to 100, or remove the tag, once reports confirm your legitimate senders pass.",
+        }
+        if not parsed["pct_valid"]:
+            return Finding(
+                module=self.name,
+                target=host,
+                severity="medium",
+                title="Mail authentication policy has an invalid pct value",
+                detail=(
+                    f"The policy is set to {policy}, but the record's pct value is not a whole "
+                    "number from 0 to 100. Receivers may ignore the value or the whole record, "
+                    "so the policy cannot be relied on for any mail."
+                ),
+                evidence={
+                    **evidence,
+                    "remediation": "Set pct to a whole number from 0 to 100, or remove the tag so the policy covers all mail.",
+                },
+            )
+
+        if remainder == "quarantine":
+            rest = "quarantine it instead of rejecting it"
+        else:
+            rest = (
+                "handle it as p=none and deliver it. Spoofed mail in that share reaches recipients"
+            )
+        if pct == 0:
+            return Finding(
+                module=self.name,
+                target=host,
+                severity="medium",
+                title="Mail authentication policy is switched off by pct=0",
+                detail=(
+                    f"The policy is set to {policy}, but pct=0 means no mail that fails "
+                    f"authentication is {acted[policy]}. Receivers {rest}."
+                ),
+                evidence=evidence,
+            )
+        return Finding(
+            module=self.name,
+            target=host,
+            severity="low",
+            title="Mail authentication policy is only partially applied",
+            detail=(
+                f"The policy is set to {policy}, but pct={pct} applies it to only {pct}% of mail "
+                f"that fails authentication. For the other {100 - pct}%, receivers {rest}."
+            ),
+            evidence=evidence,
+        )
