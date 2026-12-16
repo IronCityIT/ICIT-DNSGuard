@@ -11,7 +11,7 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import host_of, make_resolver, query_ttl
+from ._dns import host_of, mail_routing, make_resolver, query_ttl
 
 RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "NS", "SOA", "CNAME", "CAA")
 
@@ -141,6 +141,29 @@ def audit_zone(module: str, host: str, records: list[dict[str, Any]]) -> list[Fi
                 evidence={
                     "remediation": "Publish a CAA record naming only the authorities you actually use."
                 },
+            )
+        )
+
+    mx_values = [r["value"] for r in records if r["type"] == "MX"]
+    if mail_routing(mx_values) == "invalid":
+        findings.append(
+            Finding(
+                module=module,
+                target=host,
+                severity="medium",
+                category="email",
+                title="Mail routing is misconfigured",
+                detail=(
+                    "The domain publishes a null mail record (an exchange of '.') that is not "
+                    "the single, preference-0 record the standard requires. Some senders will "
+                    "treat the domain as accepting no mail and others will try the remaining "
+                    "servers, so delivery is unpredictable."
+                ),
+                remediation=(
+                    "If the domain receives mail, remove the null record. If it does not, "
+                    "publish only 'MX 0 .' and remove every other mail record."
+                ),
+                evidence={"mx": mx_values},
             )
         )
 

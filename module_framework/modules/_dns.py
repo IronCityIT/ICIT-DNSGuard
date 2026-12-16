@@ -112,6 +112,44 @@ def find_txt(res: dns.resolver.Resolver, name: str, prefix: str) -> str:
     return ""
 
 
+def mail_routing(mx_values: list[str]) -> str:
+    """Classify a domain's MX set. Pure — takes the values `query` returned.
+
+    none     no MX at all (receivers fall back to the address record)
+    normal   one or more real mail exchangers
+    null     exactly one `MX 0 .` — RFC 7505: this domain accepts no mail
+    invalid  a `.` exchange alongside others, or with a non-zero preference.
+             RFC 7505 says a null MX MUST be the only MX; mixed, it is neither
+             a working mail route nor a valid declaration of none.
+    """
+    if not mx_values:
+        return "none"
+    parsed = []
+    for value in mx_values:
+        preference, _, exchange = value.strip().partition(" ")
+        parsed.append((preference.strip(), exchange.strip()))
+    if not any(exchange == "." for _, exchange in parsed):
+        return "normal"
+    if len(parsed) == 1 and parsed[0][0] == "0":
+        return "null"
+    return "invalid"
+
+
+def has_null_mx(res: dns.resolver.Resolver, host: str) -> bool:
+    """True when the domain validly declares, per RFC 7505, that it accepts no mail."""
+    return mail_routing(query(res, host, "MX")) == "null"
+
+
+def spf_sends_nothing(record: str) -> bool:
+    """True for `v=spf1 -all` — a sender policy that authorises no server at all.
+
+    Anything more (an include, an ip4, a softer all) means somebody may send as
+    the domain, so signing and the rest of the mail posture still matter.
+    """
+    terms = record.lower().split()
+    return terms == ["v=spf1", "-all"]
+
+
 #: Why a lookup produced no usable answer. The distinction matters for takeover
 #: analysis and is lost by `query`, which collapses all of these to [].
 #:   ok        records were returned

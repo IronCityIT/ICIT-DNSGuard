@@ -7,7 +7,14 @@ from typing import Any
 
 from base import Finding, ScanModule
 
-from ._dns import DKIM_SELECTORS, find_txt, host_of, make_resolver
+from ._dns import (
+    DKIM_SELECTORS,
+    find_txt,
+    has_null_mx,
+    host_of,
+    make_resolver,
+    spf_sends_nothing,
+)
 
 
 class DkimAudit(ScanModule):
@@ -24,6 +31,27 @@ class DkimAudit(ScanModule):
             return []
         res = make_resolver(ctx.get("nameservers"))
         selectors = tuple(ctx.get("dkim_selectors") or DKIM_SELECTORS)
+
+        # A domain that receives nothing (null MX) and authorises no sender
+        # (`v=spf1 -all`) has no mail to sign. Reporting missing keys there is
+        # telling a client to set up mail on a domain that deliberately has none.
+        spf = find_txt(res, host, "v=spf1")
+        if spf_sends_nothing(spf) and has_null_mx(res, host):
+            return [
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="info",
+                    category="email",
+                    title="Domain is declared as not handling mail",
+                    detail=(
+                        "The domain publishes a null mail record, so it accepts no mail, and a "
+                        "sender policy that authorises no server, so it sends none. Mail "
+                        "signing keys are not needed while it stays that way."
+                    ),
+                    evidence={"null_mx": True, "spf": spf},
+                )
+            ]
 
         def probe(selector: str) -> str | None:
             record = find_txt(res, f"{selector}._domainkey.{host}", "v=dkim1")
