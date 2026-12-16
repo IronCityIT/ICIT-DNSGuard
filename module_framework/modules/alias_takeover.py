@@ -141,6 +141,13 @@ CLAIMABLE_ZONES: dict[str, dict[str, Any]] = {
     "tilda.ws": {"kind": "site builder", "open": False},
 }
 
+#: How many alias hops are followed from the client's record before giving up.
+#: Real chains through a CDN, front door or traffic manager to an app host are
+#: two or three hops; resolvers themselves stop well short of twenty. A chain
+#: longer than this is reported as unassessed rather than judged on a name that
+#: may not be its end.
+MAX_ALIAS_HOPS = 8
+
 #: Labels a person is expected to trust with something. A takeover of `blog` is
 #: an embarrassment; a takeover of `vpn`, `sso` or `login` is a credential
 #: harvester on a hostname the client's own staff were taught to use, served over
@@ -183,6 +190,22 @@ def _label_of(fqdn: str, root: str) -> str:
     if fqdn.endswith("." + root):
         return fqdn[: -(len(root) + 1)].split(".")[0]
     return fqdn.split(".")[0]
+
+
+def _path(v: dict[str, Any]) -> str:
+    """How the client's host reaches the name being judged, for finding text.
+
+    A one-hop alias reads exactly as it always has. A longer chain names every
+    hop and the name at the end, because that last name — not the client's
+    first hop — is the one that is missing and the one somebody would claim.
+    """
+    chain = v.get("chain") or [v["host"], v["destination"]]
+    if len(chain) <= 2:
+        return f"is an alias for {v['destination']}"
+    return (
+        f"is an alias for {v['destination']}, and that alias chain "
+        f"({' → '.join(chain)}) ends at {chain[-1]}"
+    )
 
 
 def _zone_entry(apex: str) -> dict[str, Any] | None:
@@ -337,10 +360,56 @@ class AliasTakeover(ScanModule):
         cache[parent] = status == "nxdomain"
         return cache[parent]
 
+    def _follow(self, res: Any, fqdn: str, destination: str) -> tuple[list[str], str]:
+        """The alias chain from the client's host to the name at its end.
+
+        The resolver follows a chain on our behalf, so an address lookup on the
+        first hop of `shop -> front-door -> gone-app` returns the *last* name's
+        NXDOMAIN. Judging the first hop on that answer blames the wrong zone and
+        misses the open-signup one where the claim would really happen. So the
+        chain is walked here, one alias lookup per hop, and the verdict is drawn
+        on the name where it stops.
+
+        Returns the chain (client host first) and why it could not be followed:
+        "" when it ended normally, "error" when a lookup did not complete, or a
+        sentence when it loops or runs past MAX_ALIAS_HOPS.
+        """
+        chain = [fqdn, destination]
+        while True:
+            status, targets = resolution(res, chain[-1], "CNAME")
+            if status == "error":
+                return chain, "error"
+            if status != "ok" or not targets:
+                # NXDOMAIN or no alias here: this is the end of the chain.
+                return chain, ""
+            following = targets[0].rstrip(".").lower()
+            if following in chain:
+                return chain, f"the alias chain loops back to {following}"
+            if len(chain) - 1 >= MAX_ALIAS_HOPS:
+                return chain, f"the alias chain is longer than {MAX_ALIAS_HOPS} hops"
+            chain.append(following)
+
     def _verdict(
         self, res: Any, fqdn: str, destination: str, root: str, cache: dict[str, bool]
     ) -> dict[str, Any]:
-        status, addresses = resolution(res, destination, "A")
+        chain, broken = self._follow(res, fqdn, destination)
+        if broken == "error":
+            row = self._row(fqdn, destination, "unresolved", reason="lookup did not complete")
+        elif broken:
+            # Not a resolver problem, so the "try another resolver" advice does
+            # not apply; marked so the finding can say what does.
+            row = self._row(fqdn, destination, "unresolved", reason=broken, chain_problem=True)
+        else:
+            row = self._judge(res, fqdn, destination, chain[-1], cache)
+        # `destination` stays the client's own first hop so finding keys and the
+        # recorded baseline do not move; `terminal` is the name that was judged.
+        return {**row, "terminal": chain[-1], "chain": chain}
+
+    def _judge(
+        self, res: Any, fqdn: str, destination: str, terminal: str, cache: dict[str, bool]
+    ) -> dict[str, Any]:
+        """The verdict for the name at the end of the chain."""
+        status, addresses = resolution(res, terminal, "A")
         if status == "ok" and addresses:
             return self._row(fqdn, destination, "resolves", addresses=addresses)
 
@@ -349,7 +418,7 @@ class AliasTakeover(ScanModule):
             # as inconclusive rather than folded into either a pass or a finding.
             return self._row(fqdn, destination, "unresolved", reason="lookup did not complete")
 
-        parent = destination.split(".", 1)[1] if "." in destination else destination
+        parent = terminal.split(".", 1)[1] if "." in terminal else terminal
         trustworthy = self._negatives_are_faithful(res, parent, cache)
 
         if not trustworthy:
@@ -375,7 +444,7 @@ class AliasTakeover(ScanModule):
 
         # NXDOMAIN, from a resolver that has just demonstrated it means it. The
         # destination name is free. What would it cost to take it?
-        apex = zone_apex(res, destination)
+        apex = zone_apex(res, terminal)
         if not apex:
             return self._row(fqdn, destination, "unregistered_domain", apex="")
 
@@ -395,6 +464,10 @@ class AliasTakeover(ScanModule):
             return None
 
         host, destination = v["host"], v["destination"]
+        # The name that is actually missing: the client's first hop for a
+        # one-hop alias, the last name in the chain otherwise.
+        terminal = v.get("terminal", destination)
+        via = _path(v)
         label = _label_of(host, root)
         trusted = label in TRUSTED_LABELS
 
@@ -406,7 +479,7 @@ class AliasTakeover(ScanModule):
                 "confirmed",
                 title="An alias points at a domain nobody has registered",
                 detail=(
-                    f"{host} is an alias for {destination}, and no part of that destination is "
+                    f"{host} {via}, and no part of that destination is "
                     "registered. Anyone can register the domain and immediately control what "
                     f"{host} answers — including obtaining a valid certificate for it, because "
                     "certificate authorities will issue to whoever controls the name."
@@ -427,7 +500,7 @@ class AliasTakeover(ScanModule):
                 "confirmed",
                 title="An alias points at a name somebody else can claim",
                 detail=(
-                    f"{host} is an alias for {destination}, which does not exist. Its parent "
+                    f"{host} {via}, which does not exist. Its parent "
                     f"{service['zone']} is a {service['kind']} service, where names under it are "
                     + (
                         "handed out to whoever asks for them first. Claiming this one takes an "
@@ -441,7 +514,7 @@ class AliasTakeover(ScanModule):
                     )
                 ),
                 remediation=(
-                    f"Delete the alias record for {host}, or re-claim {destination} on "
+                    f"Delete the alias record for {host}, or re-claim {terminal} on "
                     f"{service['zone']} before somebody else does. Deleting is the safer order."
                 ),
             )
@@ -454,7 +527,7 @@ class AliasTakeover(ScanModule):
                 "possible",
                 title="An alias points at a destination that does not exist",
                 detail=(
-                    f"{host} is an alias for {destination}, which returns NXDOMAIN. Its parent "
+                    f"{host} {via}, which returns NXDOMAIN. Its parent "
                     f"zone {v['apex']} is registered and is not a service known to hand out names "
                     "on request, so whether an outsider could claim this destination has not been "
                     "established — only that the record leads nowhere and something could be put "
@@ -474,11 +547,31 @@ class AliasTakeover(ScanModule):
                 "confirmed",
                 title="An alias points at a name with no address",
                 detail=(
-                    f"{host} is an alias for {destination}, which exists but publishes no address "
+                    f"{host} {via}, which exists but publishes no address "
                     "record. Requests to this hostname fail. The destination is registered, so "
                     "this is a broken record rather than a takeover risk."
                 ),
-                remediation=f"Publish an address for {destination}, or remove the alias for {host}.",
+                remediation=f"Publish an address for {terminal}, or remove the alias for {host}.",
+            )
+
+        if v.get("chain_problem"):
+            chain = " → ".join(v.get("chain") or [host, destination])
+            return self._make(
+                v,
+                root,
+                "info",
+                "inconclusive",
+                title="An alias destination could not be checked",
+                detail=(
+                    f"{host} is an alias for {destination}, but the alias chain ({chain}) could "
+                    f"not be followed to its end: {v['reason']}. This is not a pass. Wherever the "
+                    "chain was meant to end may be claimable by somebody else."
+                ),
+                remediation=(
+                    f"Review the alias records along {chain} and repair or delete the alias for "
+                    f"{host}. Until the chain ends at a name that can be checked, this alias is "
+                    "unassessed, not clean."
+                ),
             )
 
         return self._make(
@@ -488,13 +581,13 @@ class AliasTakeover(ScanModule):
             "inconclusive",
             title="An alias destination could not be checked",
             detail=(
-                f"{host} is an alias for {destination}, and it could not be established whether "
+                f"{host} {via}, and it could not be established whether "
                 f"that destination exists: {v.get('reason', 'the lookup did not complete')}. This "
                 "is not a pass. The destination may well be claimable by somebody else, and this "
                 "check should be repeated from a resolver that reports NXDOMAIN faithfully."
             ),
             remediation=(
-                f"Re-run this check against {destination} using a resolver that returns "
+                f"Re-run this check against {terminal} using a resolver that returns "
                 "NXDOMAIN for names that do not exist — pass --nameservers to the scanner. "
                 "Until then this alias is unassessed, not clean."
             ),
