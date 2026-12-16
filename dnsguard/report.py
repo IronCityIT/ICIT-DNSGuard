@@ -173,6 +173,9 @@ def _email_security(findings: builtins.list[Any], posture: Posture) -> dict[str,
         "dmarc_record": dmarc.get("record", ""),
         "dmarc_valid": bool(dmarc.get("record")),
         "dmarc_policy": dmarc.get("policy", "none"),
+        # True when the policy comes from the parent domain's record because this
+        # name publishes none of its own (RFC 7489 6.6.3).
+        "dmarc_inherited": bool(dmarc.get("inherited")),
         "dmarc_rua": dmarc.get("rua", []),
         "dmarc_issues": _titles(findings, "dmarc_audit"),
         "mta_sts": any(f.evidence.get("mta_sts") for f in transport),
