@@ -485,8 +485,12 @@
             const es = data.email_security || {};
             updateStatus('spf-status', es.spf_valid, es.spf_valid ? '✓' : '⚠');
             updateStatus('dkim-status', es.dkim_configured, es.dkim_configured ? '✓' : '⚠');
-            document.getElementById('dmarc-status').textContent = es.dmarc_valid ? (es.dmarc_policy || 'OK') : 'none';
-            document.getElementById('dmarc-status').className = 'status-indicator ' + (es.dmarc_policy === 'reject' ? 'valid' : es.dmarc_valid ? 'partial' : 'invalid');
+            // A policy applied to under 100% of failing mail is partial, never green.
+            // Reports stored before dmarc_pct existed have no value: treat as 100.
+            const dmarcPct = (typeof es.dmarc_pct === 'number') ? es.dmarc_pct : 100;
+            const dmarcPartial = es.dmarc_policy !== 'none' && dmarcPct < 100;
+            document.getElementById('dmarc-status').textContent = es.dmarc_valid ? ((es.dmarc_policy || 'OK') + (dmarcPartial ? ' (' + dmarcPct + '%)' : '')) : 'none';
+            document.getElementById('dmarc-status').className = 'status-indicator ' + (es.dmarc_policy === 'reject' && !dmarcPartial ? 'valid' : es.dmarc_valid ? 'partial' : 'invalid');
             updateStatus('dnssec-status', data.dnssec?.implemented, data.dnssec?.implemented ? '✓' : '✗');
             document.getElementById('subdomains-count').textContent = (data.subdomains || []).length;
             document.getElementById('threat-count').textContent = data.threat_indicators || 0;

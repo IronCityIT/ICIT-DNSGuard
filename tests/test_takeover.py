@@ -52,12 +52,29 @@ class FakeDns:
         key = name.lower()
         if key in self.failing:
             return "error", []
+        # A recursive resolver follows an alias chain on the caller's behalf: an
+        # address query for the first name in `a -> b -> gone` comes back as the
+        # answer for `gone` — NXDOMAIN if it does not exist. Modelled here so a
+        # module that only looks at the first hop is tested against what it
+        # would really be told. A loop or an over-long chain is a SERVFAIL.
+        seen = {key}
+        while rtype.upper() != "CNAME" and (key, "CNAME") in self.records:
+            key = self.records[(key, "CNAME")][0].rstrip(".").lower()
+            if key in seen or len(seen) > 16:
+                return "error", []
+            if key in self.failing:
+                return "error", []
+            seen.add(key)
         values = self.records.get((key, rtype.upper()))
         if values:
             return "ok", list(values)
         if key in self.names:
             return "nodata", []
         if self.negatives == "wildcard":
+            # A wildcard address record: every name exists and has an address,
+            # and — as with a real `*` A record — none of them is an alias.
+            if rtype.upper() == "CNAME":
+                return "nodata", []
             return "ok", ["192.0.2.254"]
         return self.negatives, []
 
@@ -261,6 +278,209 @@ def test_a_platform_needing_an_account_is_high_not_critical(monkeypatch):
     f = by_asset(run(monkeypatch, dns, {"secure.example.com"}), "secure.example.com")[0]
     assert f.evidence["service"]["open"] is False
     assert f.severity == "high"
+
+
+# ── alias chains: the verdict belongs to the name at the end ─────────────────
+
+#: The usual shape of a real takeover: the client's alias points at a front door
+#: or CDN name, which is itself an alias for the app host that was deleted.
+FRONT_DOOR_CHAIN = {
+    ("shop.example.com", "CNAME"): ["client.azurefd.net."],
+    ("client.azurefd.net", "CNAME"): ["gone-app.azurewebsites.net."],
+    ("azurefd.net", "SOA"): ["ns1.example-dns.net. x. 1 2 3 4 5"],
+    ("azurewebsites.net", "SOA"): ["ns1.example-dns.net. x. 1 2 3 4 5"],
+}
+
+#: Names that must never appear in client-facing text.
+UNDERLYING_TOOLS = ("dnspython", "dns.resolver", "nuclei", "zap", "subjack", "amass", "subfinder")
+
+
+def _text(f) -> str:
+    return f"{f.title} {f.detail} {f.remediation}".lower()
+
+
+def test_a_two_hop_chain_to_an_open_signup_zone_is_a_claimable_takeover(monkeypatch):
+    """The resolver follows the chain for us, so the NXDOMAIN that comes back
+    for the first hop belongs to the *last* name. Judging the intermediate front
+    door name instead sent the client to the wrong provider at the wrong
+    confidence, and missed the open-signup zone where the claim actually happens."""
+    dns = FakeDns(dict(FRONT_DOOR_CHAIN))
+    findings = run(monkeypatch, dns, {"shop.example.com"})
+    found = by_asset(findings, "shop.example.com")
+    assert len(found) == 1
+    f = found[0]
+    assert f.title == "An alias points at a name somebody else can claim"
+    assert f.confidence == "confirmed"
+    assert f.severity == "high"
+    assert f.evidence["verdict"] == "claimable_service"
+    assert f.evidence["service"]["zone"] == "azurewebsites.net"
+    assert f.evidence["apex"] == "azurewebsites.net"
+    # The client's own record is still what the finding is keyed on, so an
+    # existing finding for this host does not change identity.
+    assert f.evidence["destination"] == "client.azurefd.net"
+    assert f.evidence["terminal"] == "gone-app.azurewebsites.net"
+    assert f.evidence["chain"] == [
+        "shop.example.com",
+        "client.azurefd.net",
+        "gone-app.azurewebsites.net",
+    ]
+    assert f.key == "claimable_service:shop.example.com"
+    # The dead name and the whole path to it are in front of the reader.
+    assert "gone-app.azurewebsites.net" in f.detail
+    assert "shop.example.com → client.azurefd.net → gone-app.azurewebsites.net" in f.detail
+    assert f.remediation.startswith("Delete the alias record for shop.example.com")
+    assert "gone-app.azurewebsites.net" in f.remediation
+    # And the old wrong answer about the intermediate is gone.
+    assert not [x for x in findings if x.evidence.get("apex") == "azurefd.net"]
+
+
+def test_the_control_probe_is_run_against_the_dead_names_zone(monkeypatch):
+    """The control vouches for the NXDOMAIN it is paired with. That NXDOMAIN is
+    the terminal's, so the probe has to be under the terminal's parent."""
+    probed = []
+    dns = FakeDns(dict(FRONT_DOOR_CHAIN))
+    real = dns.resolution
+
+    def capturing(res, name, rtype="A"):
+        if name.startswith("dnsguard-control-"):
+            probed.append(name)
+        return real(res, name, rtype)
+
+    install(monkeypatch, dns, {"shop.example.com"})
+    monkeypatch.setattr(alias_takeover, "resolution", capturing)
+    AliasTakeover().run(one("example.com"), {})
+    assert len(probed) == 1
+    assert probed[0].endswith(".azurewebsites.net")
+
+
+def test_a_two_hop_chain_to_an_unknown_zone_is_dangling_under_the_terminals_apex(monkeypatch):
+    dns = FakeDns(
+        {
+            ("old.example.com", "CNAME"): ["edge.cdn.example.org."],
+            ("edge.cdn.example.org", "CNAME"): ["gone.partner-corp.example.net."],
+            ("cdn.example.org", "SOA"): ["ns1.cdn.example.org. x. 1 2 3 4 5"],
+            ("partner-corp.example.net", "SOA"): ["ns1.partner-corp.example.net. x. 1 2 3 4 5"],
+        }
+    )
+    f = by_asset(run(monkeypatch, dns, {"old.example.com"}), "old.example.com")[0]
+    assert f.evidence["verdict"] == "dangling"
+    assert f.evidence["apex"] == "partner-corp.example.net"
+    assert f.evidence["terminal"] == "gone.partner-corp.example.net"
+    assert f.evidence["destination"] == "edge.cdn.example.org"
+    assert "gone.partner-corp.example.net" in f.detail
+    assert "partner-corp.example.net" in f.remediation
+    assert f.remediation.startswith("Delete the alias record for old.example.com")
+
+
+def test_a_chain_whose_last_name_resolves_produces_no_finding(monkeypatch):
+    dns = FakeDns(
+        {
+            ("www.example.com", "CNAME"): ["client.azurefd.net."],
+            ("client.azurefd.net", "CNAME"): ["live-app.azurewebsites.net."],
+            ("live-app.azurewebsites.net", "A"): ["192.0.2.20"],
+        }
+    )
+    findings = run(monkeypatch, dns, {"www.example.com"})
+    assert by_asset(findings, "www.example.com") == []
+    checked = [f for f in findings if f.title == "Alias destinations checked"][0]
+    row = [r for r in checked.evidence["checked"] if r["host"] == "www.example.com"][0]
+    assert row["verdict"] == "resolves"
+    assert row["addresses"] == ["192.0.2.20"]
+    assert row["terminal"] == "live-app.azurewebsites.net"
+
+
+def test_an_alias_loop_is_inconclusive_with_a_reason(monkeypatch):
+    dns = FakeDns(
+        {
+            ("loop.example.com", "CNAME"): ["a.loop.example.net."],
+            ("a.loop.example.net", "CNAME"): ["b.loop.example.net."],
+            ("b.loop.example.net", "CNAME"): ["a.loop.example.net."],
+        }
+    )
+    findings = run(monkeypatch, dns, {"loop.example.com"})
+    row = [f for f in findings if f.asset == "loop.example.com"][0]
+    assert row.evidence["verdict"] == "unresolved"
+    assert row.confidence == "inconclusive"
+    assert row.severity == "info"
+    assert "loop" in row.evidence["reason"]
+    assert "a.loop.example.net" in row.evidence["reason"]
+    assert "not a pass" in row.detail
+
+
+def _long_chain(hops: int) -> dict[tuple[str, str], list[str]]:
+    names = ["deep.example.com"] + [f"h{i}.chain.example.net" for i in range(1, hops + 1)]
+    return {(a, "CNAME"): [f"{b}."] for a, b in zip(names, names[1:], strict=False)} | {
+        ("chain.example.net", "SOA"): ["ns1.chain.example.net. x. 1 2 3 4 5"]
+    }
+
+
+def test_an_over_long_chain_is_inconclusive_with_a_reason(monkeypatch):
+    hops = alias_takeover.MAX_ALIAS_HOPS + 1
+    dns = FakeDns(_long_chain(hops))
+    findings = run(monkeypatch, dns, {"deep.example.com"})
+    row = [f for f in findings if f.asset == "deep.example.com"][0]
+    assert row.evidence["verdict"] == "unresolved"
+    assert row.confidence == "inconclusive"
+    assert str(alias_takeover.MAX_ALIAS_HOPS) in row.evidence["reason"]
+
+
+def test_a_chain_at_the_hop_limit_is_still_followed_to_the_end(monkeypatch):
+    hops = alias_takeover.MAX_ALIAS_HOPS
+    dns = FakeDns(_long_chain(hops))
+    f = by_asset(run(monkeypatch, dns, {"deep.example.com"}), "deep.example.com")[0]
+    assert f.evidence["verdict"] == "dangling"
+    assert f.evidence["terminal"] == f"h{hops}.chain.example.net"
+    assert len(f.evidence["chain"]) == hops + 1
+
+
+def test_a_lookup_failure_part_way_down_a_chain_is_inconclusive(monkeypatch):
+    dns = FakeDns(dict(FRONT_DOOR_CHAIN), failing={"client.azurefd.net"})
+    findings = run(monkeypatch, dns, {"shop.example.com"})
+    row = next(f for f in findings if f.asset == "shop.example.com")
+    assert row.evidence["verdict"] == "unresolved"
+    assert row.evidence["reason"] == "lookup did not complete"
+
+
+def test_a_single_hop_alias_reads_exactly_as_before(monkeypatch):
+    """Following chains must not change what a one-hop alias says or how it is
+    keyed: the live baseline and every stored finding depend on both."""
+    dns = FakeDns(
+        {
+            ("blog.example.com", "CNAME"): ["gone.mynetgear.com."],
+            ("mynetgear.com", "SOA"): ["ns2.no-ip.com. x. 1 2 3 4 5"],
+        }
+    )
+    f = by_asset(run(monkeypatch, dns, {"blog.example.com"}), "blog.example.com")[0]
+    assert f.key == "claimable_service:blog.example.com"
+    assert f.evidence["destination"] == "gone.mynetgear.com"
+    assert f.evidence["terminal"] == "gone.mynetgear.com"
+    assert f.evidence["chain"] == ["blog.example.com", "gone.mynetgear.com"]
+    assert f.detail.startswith(
+        "blog.example.com is an alias for gone.mynetgear.com, which does not exist. Its parent "
+        "mynetgear.com is a dynamic DNS service"
+    )
+    assert "→" not in f.detail
+    assert f.remediation == (
+        "Delete the alias record for blog.example.com, or re-claim gone.mynetgear.com on "
+        "mynetgear.com before somebody else does. Deleting is the safer order."
+    )
+
+
+def test_chain_findings_name_no_underlying_tool_or_library(monkeypatch):
+    dns = FakeDns(
+        dict(FRONT_DOOR_CHAIN)
+        | {
+            ("loop.example.com", "CNAME"): ["a.loop.example.net."],
+            ("a.loop.example.net", "CNAME"): ["loop.example.com."],
+            ("old.example.com", "CNAME"): ["edge.cdn.example.org."],
+            ("edge.cdn.example.org", "CNAME"): ["gone.abandoned-brand.com."],
+        }
+    )
+    findings = run(monkeypatch, dns, {"shop.example.com", "loop.example.com", "old.example.com"})
+    assert len([f for f in findings if f.asset != f.target]) == 3
+    for f in findings:
+        for tool in UNDERLYING_TOOLS:
+            assert tool not in _text(f), (tool, f.title)
 
 
 # ── reporting contract ───────────────────────────────────────────────────────

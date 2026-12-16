@@ -173,6 +173,9 @@ def _email_security(findings: builtins.list[Any], posture: Posture) -> dict[str,
         "dmarc_record": dmarc.get("record", ""),
         "dmarc_valid": bool(dmarc.get("record")),
         "dmarc_policy": dmarc.get("policy", "none"),
+        # The share of failing mail the policy covers. p=reject at pct=25 is not
+        # the green "reject" a dashboard would otherwise show for it.
+        "dmarc_pct": dmarc.get("pct", 100),
         "dmarc_rua": dmarc.get("rua", []),
         "dmarc_issues": _titles(findings, "dmarc_audit"),
         "mta_sts": any(f.evidence.get("mta_sts") for f in transport),
