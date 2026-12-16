@@ -76,6 +76,26 @@ def parse_policy(text: str) -> dict[str, Any]:
     return policy
 
 
+def policy_problems(policy: dict[str, Any]) -> list[str]:
+    """What makes this policy one a sender would discard (RFC 8461 §3.2).
+
+    `version: STSv1`, `mode` and a numeric `max_age` are required; `mx` is
+    required unless the mode is `none`. A sender that cannot apply a policy
+    applies none of it, so any of these missing means no MTA-STS at all — not a
+    weaker form of it.
+    """
+    problems = []
+    if str(policy.get("version", "")).strip() != "STSv1":
+        problems.append("version is not STSv1")
+    if str(policy.get("mode", "")).lower() not in MODES:
+        problems.append("mode is missing or not one of enforce, testing, none")
+    if str(policy.get("mode", "")).lower() != "none" and not policy.get("mx"):
+        problems.append("no mx line")
+    if not str(policy.get("max_age", "")).strip().isdigit():
+        problems.append("max_age is missing or not a number of seconds")
+    return problems
+
+
 def fetch_policy(session: Any, host: str) -> tuple[str, str]:
     """Retrieve the policy. Returns (status, body).
 
@@ -197,8 +217,9 @@ class TransportSecurityAudit(ScanModule):
                     category="email",
                     title="An MTA-STS policy is advertised but not published",
                     detail=(
-                        f"The _mta-sts record tells senders a policy exists, but nothing is "
-                        f"served at https://mta-sts.{host}{POLICY_PATH}. A sender fetches the "
+                        f"The _mta-sts record tells senders a policy exists, but the policy "
+                        f"could not be retrieved: nothing is served at "
+                        f"https://mta-sts.{host}{POLICY_PATH}. A sender fetches the "
                         "policy, fails, and falls back to unprotected delivery — so the record "
                         "provides no protection while appearing to."
                     ),
@@ -230,6 +251,30 @@ class TransportSecurityAudit(ScanModule):
                         "policy applies none of it."
                     ),
                     remediation="Correct the policy file to declare mode: enforce.",
+                    evidence=evidence,
+                )
+            ]
+
+        problems = policy_problems(policy)
+        if problems:
+            evidence["policy_problems"] = problems
+            return [
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="medium",
+                    category="email",
+                    title="The MTA-STS policy is malformed and will not be applied",
+                    detail=(
+                        f"The policy at https://mta-sts.{host}{POLICY_PATH} declares mode: "
+                        f"{mode}, but {'; '.join(problems)}. A sender discards a policy it "
+                        "cannot validate and falls back to unprotected delivery, so this "
+                        "domain has no enforced mail transport encryption."
+                    ),
+                    remediation=(
+                        "Correct the policy file so it carries version: STSv1, a mode, "
+                        "an mx line for every mail host, and max_age in seconds."
+                    ),
                     evidence=evidence,
                 )
             ]
@@ -273,6 +318,9 @@ class TransportSecurityAudit(ScanModule):
                 )
             ]
 
+        # The one state in which the report may say inbound mail transport is
+        # protected. dnsguard/report.py reads this flag; nothing else sets it.
+        evidence["mta_sts"] = True
         findings = [
             Finding(
                 module=self.name,
