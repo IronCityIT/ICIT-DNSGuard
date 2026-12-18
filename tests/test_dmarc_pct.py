@@ -26,7 +26,7 @@ INVALID = "Mail authentication policy has an invalid pct value"
 
 
 def scan(monkeypatch, record):
-    monkeypatch.setattr(dmarc_audit, "find_txt", lambda *a, **k: record)
+    monkeypatch.setattr(dmarc_audit, "matching_txt", lambda *a, **k: [record] if record else [])
     monkeypatch.setattr(dmarc_audit, "make_resolver", lambda *a, **k: object())
     return dmarc_audit.DmarcAudit().run(parse_targets(["example.com"])[0], {})
 

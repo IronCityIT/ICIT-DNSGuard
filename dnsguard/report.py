@@ -176,6 +176,9 @@ def _email_security(findings: builtins.list[Any], posture: Posture) -> dict[str,
         # The share of failing mail the policy covers. p=reject at pct=25 is not
         # the green "reject" a dashboard would otherwise show for it.
         "dmarc_pct": dmarc.get("pct", 100),
+        # True when the policy comes from the parent domain's record because this
+        # name publishes none of its own (RFC 7489 6.6.3).
+        "dmarc_inherited": bool(dmarc.get("inherited")),
         "dmarc_rua": dmarc.get("rua", []),
         "dmarc_issues": _titles(findings, "dmarc_audit"),
         "mta_sts": any(f.evidence.get("mta_sts") for f in transport),
