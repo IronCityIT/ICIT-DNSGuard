@@ -74,6 +74,46 @@ def find_all_mechanism(record: str) -> str:
     return ""
 
 
+def find_redirect(record: str) -> str:
+    """The record's redirect= target, or "" if it has none. Case-insensitive."""
+    joined = re.sub(r'"\s+"', "", record)
+    for term in joined.split()[1:]:
+        if term.lower().startswith("redirect="):
+            return term.split("=", 1)[1]
+    return ""
+
+
+def follow_redirects(domain: str, record: str, fetch: FetchTxt) -> tuple[str | None, list[str]]:
+    """The all-mechanism that decides mail matching no other term, and the
+    redirect targets followed to find it.
+
+    A record with no all-mechanism hands evaluation to its redirect= target (RFC
+    7208 section 6.1), so the target's result is this domain's result. "" means
+    the policy ends with neither, which leaves unlisted senders neutral. None
+    means it cannot be established here: a lookup failed, the name is a macro,
+    the target publishes no policy, or the chain loops or runs too long. The last
+    three are permanent errors, which the lookup-tree check reports.
+    """
+    seen = {domain.lower().rstrip(".")}
+    chain: list[str] = []
+    current = record
+    while True:
+        qualifier = find_all_mechanism(current)
+        target = find_redirect(current)
+        if qualifier or not target:
+            return qualifier, chain
+        name = target.lower().rstrip(".")
+        chain.append(name)
+        if "%" in name or name in seen or len(chain) > _MAX_DEPTH:
+            return None, chain
+        seen.add(name)
+        status, values = fetch(name)
+        policies = [v for v in values if v.lower().startswith("v=spf1")]
+        if status != "ok" or not policies:
+            return None, chain
+        current = policies[0]
+
+
 def parse_spf(record: str) -> dict[str, Any]:
     """Pure parse of an SPF record. No network access — unit-testable on its own."""
     qualifier = find_all_mechanism(record)
@@ -287,32 +327,77 @@ class SpfAudit(ScanModule):
                 )
             ]
 
+        fetched: dict[str, tuple[str, list[str]]] = {}
+
+        def fetch(name: str) -> tuple[str, list[str]]:
+            # The redirect walk and the lookup tree ask for the same names.
+            if name not in fetched:
+                fetched[name] = resolution(res, name, "TXT")
+            return fetched[name]
+
         parsed = parse_spf(record)
-        tree = count_tree_lookups(host, record, lambda name: resolution(res, name, "TXT"))
+        tree = count_tree_lookups(host, record, fetch)
         if tree.permerror:
             # The whole-tree figure is the one receivers enforce. Within budget the
             # top-level figure stays, so existing grades and reports do not move.
             parsed["lookup_count"] = tree.lookups
+        qualifier, redirects = follow_redirects(host, record, fetch)
+        via = ""
+        if redirects:
+            # The redirect target's all-mechanism is this domain's policy.
+            via = f" through its redirect to {redirects[-1]}"
+            parsed["redirect"] = redirects
+            if qualifier is not None:
+                parsed["qualifier"] = qualifier
+                parsed["strength"] = _STRENGTHS[qualifier]
         findings: list[Finding] = []
         issues: list[str] = []
 
-        if parsed["qualifier"] == "+all":
+        if qualifier == "+all":
             findings.append(
                 Finding(
                     module=self.name,
                     target=host,
                     severity="critical",
                     title="Sender policy authorises every server on the internet",
-                    detail="The SPF record's all-mechanism is +all (a bare all means the same), which permits any host to send mail as this domain.",
+                    detail=f"The SPF record's all-mechanism is +all (a bare all means the same){via}, which permits any host to send mail as this domain.",
                     evidence={
                         **parsed,
                         "remediation": "Replace +all (or a bare all) with -all and enumerate your real senders.",
                     },
                 )
             )
-        elif parsed["qualifier"] in ("~all", "?all", ""):
+        elif qualifier == "~all":
+            issues.append(f"policy ends in ~all (soft fail){via}")
+        elif qualifier == "?all":
             issues.append(
-                f"policy ends in {parsed['qualifier'] or 'no all-mechanism'} ({parsed['strength']})"
+                f"policy ends in ?all (neutral){via}, so mail from servers it does not list "
+                "is neither passed nor failed: the policy is open"
+            )
+        elif qualifier == "":
+            issues.append(
+                f"policy has no all-mechanism (unspecified){via}, so mail from "
+                "servers it does not list is neither passed nor failed: the policy is open"
+            )
+        elif qualifier is None and not tree.permerror:
+            # The redirect target could not be read. Unknown is neither open nor
+            # a pass; a permanent error is already reported by the tree check.
+            findings.append(
+                Finding(
+                    module=self.name,
+                    target=host,
+                    severity="low",
+                    title="Sender policy could not be fully evaluated",
+                    detail=(
+                        "The SPF record has no all-mechanism of its own and defers to "
+                        f"{redirects[-1]}, whose policy could not be read during this scan, so "
+                        "how mail from unlisted servers is treated is unknown."
+                    ),
+                    evidence={
+                        **parsed,
+                        "remediation": f"Confirm {redirects[-1]} publishes an SPF record ending in -all, then re-scan.",
+                    },
+                )
             )
 
         if tree.permerror:
@@ -342,7 +427,7 @@ class SpfAudit(ScanModule):
                     target=host,
                     severity="info",
                     title="Sender authorisation policy is enforcing",
-                    detail=f"SPF is published and ends in {parsed['qualifier']} with {parsed['lookup_count']} lookups.",
+                    detail=f"SPF is published and ends in {parsed['qualifier']}{via} with {parsed['lookup_count']} lookups.",
                     evidence=parsed,
                 )
             )
