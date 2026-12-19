@@ -348,6 +348,11 @@ jobs:
           name: consensus-result-${{ needs.analyze.outputs.scan_id }}
           path: consensus
 
+      # Large content travels as files only: the report and the analysis are
+      # read from the artifacts downloaded above. Only small scalars go through
+      # env or arguments — a report or analysis past ~128KB in either kills the
+      # step before it starts (run 34214318274). tests/test_store_payload.py
+      # fails any workflow step that expands content inline.
       - name: Build storeScanResults payload
         env:
           SCAN_ID: ${{ needs.analyze.outputs.scan_id }}
@@ -366,19 +371,15 @@ jobs:
           ANALYSIS=$(find consensus -maxdepth 2 -name '*.json' 2>/dev/null | head -1)
           python3 tools/enrich.py --report "$REPORT" \
             ${ANALYSIS:+--consensus-file "$ANALYSIS"} -o enriched.json
-          REPORT=enriched.json
           # The dashboard renders straight off this document, so the report's own
           # shape is preserved and the routing fields are added alongside it.
-          jq --arg sid "$SCAN_ID" \
-             --arg cid "$CLIENT_ID" \
-             --arg cname "$CLIENT_NAME" \
-             --arg dom "$DOMAIN" \
-             --arg cons "$CONSENSUS_STATUS" \
-             --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-             'del(.tools_used) + {product_id: "dnsguard", scan_id: $sid, client_id: $cid,
-                   client_name: $cname, target: $dom, status: "completed",
-                   consensus: {status: $cons}, timestamp: $ts}' \
-             "$REPORT" > payload.json
+          python3 tools/store-payload.py --report enriched.json \
+            --scan-id "$SCAN_ID" \
+            --client-id "$CLIENT_ID" \
+            --client-name "$CLIENT_NAME" \
+            --target "$DOMAIN" \
+            --consensus-status "$CONSENSUS_STATUS" \
+            -o payload.json
           [ "$(head -c 1 payload.json)" = "{" ] || {
             echo "::error::payload.json does not start with {"; exit 1; }
           python3 -m json.tool payload.json > /dev/null
