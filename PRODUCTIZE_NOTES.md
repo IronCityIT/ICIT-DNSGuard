@@ -444,3 +444,69 @@ CI and stop the state drifting away from the claim again. The reason it exists
 is that this repository confidently documented a production security boundary,
 and was wrong about it for two weeks, in the direction that made the exposure
 look smaller than it was.
+
+---
+
+# HALTED: `dns-analysis.yml` not repointed to a NAS ingest because none is provisioned (2026-12-06)
+
+**Task:** change the `store` and `report-failure` jobs in `.github/workflows/dns-analysis.yml`
+so they POST to DNS Guard's NAS ingest instead of `storeScanResults`, using a per-product token
+referenced by secret name. Add a test that blocks any return to the Cloud Function.
+**Outcome:** the workflow is unchanged and no test was added. The task says to halt if no DNS Guard
+ingest endpoint or token name is defined anywhere. The route is defined in code, but the runner
+needs a URL and a token name, and neither exists. A guard test on its own would fail against the
+current workflow and turn `Quality gates` red, so it is held back until the repoint lands.
+
+**Nothing is broken today.** `gh run list --workflow dns-analysis.yml`: every run since 2026-09-14
+is `success`, including the last scheduled run (2026-10-12) and the last dispatch (2026-11-02). Both
+store steps currently get a 2xx from the Cloud Function. If the workflow were repointed at an ingest
+that is not deployed, this green pipeline would go red. (Scheduled runs stopped after 2026-10-12.
+That is the org Actions billing blocker, not this workflow.)
+
+## What was checked
+
+| Where | Found | Missing |
+|---|---|---|
+| This repo, `dnsguard/api.py` | `POST /api/v1/tenants/{tenant_id}/scans` (`ingest_scan`), `Authorization: Bearer <token>`, role `operator`, body `ScanIn` (needs `scan_id`, extra fields kept) | Not deployed (see `docs/DEVELOPER-HANDOFF.md` §2: "not deployed, not cut over") |
+| This repo, `docs/DEVELOPER-HANDOFF.md` §9 | "TARGET, not yet created: … ingest API token … Names to be agreed with whoever provisions them; not invented here." | **No runner-side token secret name. No ingest URL name.** |
+| PR #52 (`ad5f4ab`) | MariaDB store fails closed on misconfiguration (`DNSGUARD_DB_*`) | Server-side only. No runner-side contract. |
+| `ICIT-Infrastructure` `main` `ARCHITECTURE.md` | Target shape: per-product ingest token as a GitHub Actions secret, DB `dnsguard`/`dnsguard_app`. Status row: "Blocked on a MariaDB admin credential and a Cloudflare token" | No hostname, path or secret name |
+| `hosts/qnap-nas-01/SERVICES.md`, tunnel ingress table | `api`, `voice`, `compliance`, `vault`, `obb`, `mcp`, `assayiq` | **No DNS Guard hostname or origin** |
+| `hosts/qnap-nas-01/config/icit-mariadb-dump.sh` | `DBS="ironcity_security"` | **`dnsguard` not in the nightly dump.** It must be added before the DB holds real data |
+| threat-inspector PR #53 (`cf89606`) | A halt note, not a cut-over. It says threat-inspector "follows the DNS Guard pattern once proven" | No convention to copy. The brief said TI, ShadowScan and DEA had already been cut over. In TI's case they have not |
+
+## Two contract mismatches the repoint will hit, whoever does it
+
+1. **A tenant-bound token versus a multi-client workflow.** `_credential_auth` binds every token to
+   exactly one tenant. `scoped` rejects any path `tenant_id` other than the credential's tenant, and
+   `ScanService.ingest` rejects a body `client_id` that differs from it. `dns-analysis.yml` takes
+   `client_name` as a dispatch input, so the free-scan funnel writes many clients. One
+   per-product ingest token can therefore store only one client (the scheduled `ironcity` run).
+   Every other `client_id` would get 403. Bill has to choose between a per-tenant token per client
+   and a pipeline credential that is allowed to name its tenant. The second option changes
+   `dnsguard/identity.py` and is a security decision.
+2. **Status vocabulary.** The `store` payload sends `status: "completed"`, but
+   `dnsguard/scans.py` `STATUSES = ("queued", "running", "complete", "failed")`, so ingest would
+   reject it. The repoint has to send `"complete"` (or ingest has to accept the alias).
+   `"failed"` already matches.
+
+## What Bill needs to provide
+
+1. **A deployed DNS Guard ingest on qnap-nas-01.** `dnsguard.api:create_app` as a container with
+   `DNSGUARD_DB_HOST/PORT/NAME/USER/PASSWORD` set (MariaDB `dnsguard` / `dnsguard_app`) and a
+   credentials file containing an `operator` credential (`tools/credential.py`). Needs a MariaDB
+   admin credential.
+2. **`dnsguard` added to `DBS`** in `icit-mariadb-dump.sh`, with SELECT granted to the dump user.
+3. **A Cloudflare tunnel hostname** for that container. Needs a Cloudflare API token with tunnel edit.
+4. **Runner-side names, agreed fleet-wide**: the ingest token secret (for example
+   `DNSGUARD_INGEST_TOKEN`) and the base URL (secret or repo variable, for example
+   `DNSGUARD_INGEST_URL`). These are examples only and are not provisioned. Neither is on the
+   approved secret list, so Bill names and sets them.
+5. **The decision in mismatch 1** (how multi-client dispatches authenticate).
+
+**Resume check:** once 1–5 exist, change only the two POST steps and the header comment. POST to
+`${URL}/api/v1/tenants/${CLIENT_ID}/scans` with `Authorization: Bearer` from `env:` (never inside
+`run:`), fail closed if the URL or token is empty, and send `status: "complete"`. In the same PR,
+add `tests/test_scan_workflow_store.py`. It parses `dns-analysis.yml` and fails on any
+`cloudfunctions.net` or `storeScanResults` target, and on any `${{ secrets.` inside a `run:`.
+Stay out of the `ai-consensus` job, because PR #53 edits it.
