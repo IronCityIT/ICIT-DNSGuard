@@ -444,3 +444,77 @@ CI and stop the state drifting away from the claim again. The reason it exists
 is that this repository confidently documented a production security boundary,
 and was wrong about it for two weeks, in the direction that made the exposure
 look smaller than it was.
+
+---
+
+# HALTED: repoint the scan workflow at the NAS ingest (2026-12-06)
+
+Task: make `dns-analysis.yml`'s `store` and `report-failure` jobs POST to the
+product's NAS ingest with a per-product token, instead of `storeScanResults`.
+**Nothing in the workflow was changed.** The task said to copy the convention the
+other products already use and, if none exists, to stop and report the names Bill
+needs to create. No convention exists, and there is a second blocker in this
+repo's own ingest API.
+
+## Blocker 1 — no product has moved to a NAS ingest, so there is nothing to copy
+
+Checked against `main` of threat-inspector, shadowscan, surge and
+dynamic-experience-analyzer, fetched fresh on 2026-12-06:
+
+- All four still POST to `storeScanResults`, with the URL taken from the
+  `STORE_SCAN_RESULTS_URL` **secret** (`_consensus-store.yml`).
+- Only threat-inspector sends a token: secret `INGEST_TOKEN`, written as an
+  `Authorization: Bearer` header to a `umask 077` temp file removed by `trap`.
+  If the URL or token is missing, the store step fails (exit 1); the
+  failure-report step only warns.
+- None names a NAS hostname, a tunnel route or an ingest URL variable.
+  ICIT-Infrastructure `ARCHITECTURE.md` (2026-11-02) lists shadowscan, surge and
+  dynamic-experience-analyzer as "nothing stores", and threat-inspector as
+  following DNS Guard once DNS Guard's cutover is proven. DNS Guard is meant to
+  set the pattern, not follow one.
+- `docs/DEVELOPER-HANDOFF.md` §9 already says: "ingest API token … Names to be
+  agreed with whoever provisions them; not invented here."
+
+**What Bill needs to decide and create** (these are suggestions, not facts; no
+name was put in the workflow):
+
+| what | suggested name | kind | notes |
+|---|---|---|---|
+| ingest base URL | `DNSGUARD_INGEST_URL` | repo **variable** (not secret-sensitive) | the public hostname the Cloudflare tunnel publishes for the DNS Guard ingest container |
+| ingest token | `INGEST_TOKEN` | repo **secret** | same name threat-inspector already uses, so the fleet stays on one name |
+
+Also needed: the ingest container running on qnap-nas-01 behind the tunnel
+(ARCHITECTURE.md lists it as blocked on a MariaDB admin credential and a
+Cloudflare token), and the `dnsguard` DB in the nightly dump.
+
+## Blocker 2 — one per-product token cannot ingest for many clients
+
+The ingest route is `POST /api/v1/tenants/{tenant_id}/scans`
+(`dnsguard/api.py`, `ingest_scan`). Its `scoped` dependency rejects any call where
+the path tenant differs from the credential's tenant, and every credential is
+bound to exactly one tenant (`dnsguard/identity.py`, the D23 fix).
+
+The workflow ingests for whatever `client_id` comes out of `client_name` — that
+is any client, including every free-scan visitor. A single per-product token,
+which is what the store-of-record rule asks runners to hold, therefore gets a
+403 for every client but its own. Making it work needs a decision, not a guess:
+
+- (a) add an ingest-only role whose credential may write scans for any tenant
+  and do nothing else (cannot read, approve or touch policy), or
+- (b) route all runner writes through one intake tenant and move them to the
+  client's tenant on the NAS side, or
+- (c) one credential per client held as GitHub secrets (does not scale, and
+  conflicts with "a runner holds only a per-product ingest token").
+
+(a) is the smallest change that keeps the D23 property for everyone else. It
+changes the API's authorisation model, so it is its own reviewed PR, before the
+workflow repoint.
+
+## Order once unblocked
+
+1. API: decision on Blocker 2, implemented and tested.
+2. Bill creates the URL variable and token secret (names from Blocker 1).
+3. Workflow: repoint both POST steps; add a test that parses every workflow and
+   fails on `cloudfunctions.net`, `storeScanResults` or a firebase deploy target,
+   and checks every ingest POST uses the token secret by name. Not added now: on
+   today's `main` it can only be red, and a red test cannot be merged.
